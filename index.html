@@ -48,6 +48,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 .btn:focus-visible,.vf:focus-within,input:focus-visible,select:focus-visible,textarea:focus-visible,.row:focus-visible{outline:3px solid #2f6fed;outline-offset:2px}
 .quick{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--mut);cursor:pointer}
 .quick input{width:22px;height:22px;accent-color:var(--red)}
+.link{background:none;border:0;color:var(--redk);font-weight:800;text-decoration:underline;cursor:pointer;min-height:44px;padding:0 6px}
+.sh p a{color:var(--redk);font-weight:700}
 .sr{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
 .list{padding-top:22px}
 .lh{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -109,6 +111,7 @@ dialog::backdrop{background:rgb(10 8 14/.6)}
       <button class="btn" id="manual" type="button">Digitar</button>
     </div>
     <label class="quick"><input type="checkbox" id="quickChk"> Adicionar direto quando o reconhecimento for seguro</label>
+    <button class="link" id="cfg" type="button" hidden>Configurar reconhecimento automático</button>
   </section>
 
   <section class="list">
@@ -131,6 +134,16 @@ dialog::backdrop{background:rgb(10 8 14/.6)}
 <dialog id="ask"><div class="sh"><h2 id="askT" style="margin:0;font-size:22px">Confirmar</h2><p id="askP" style="margin:0"></p></div>
   <div class="acts"><span class="sp"></span><button class="btn" type="button" id="askNo">Cancelar</button><button class="btn red" type="button" id="askYes">Confirmar</button></div></dialog>
 
+<dialog id="keyDlg"><form id="keyForm">
+  <div class="sh">
+    <h2 style="margin:0;font-size:22px">Reconhecimento automático</h2>
+    <p style="margin:0">Fora do Claude, o app reconhece as cartas pela API da Anthropic usando uma chave sua. A chave fica salva só neste navegador e só é enviada para api.anthropic.com.</p>
+    <p class="conf" style="margin:0">Crie a chave em <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>, em API Keys. Cada leitura custa cerca de US$ 0,03 a 0,05 na sua conta da API. Não salve a chave em aparelhos de outras pessoas.</p>
+    <div class="grid"><label class="full">Chave da API<input id="keyIn" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-..."></label></div>
+  </div>
+  <div class="acts"><button class="btn ghost" type="button" id="keyDel">Remover chave</button><span class="sp"></span><button class="btn" type="button" id="keyCancel">Cancelar</button><button class="btn red" type="submit">Salvar</button></div>
+</form></dialog>
+
 <div class="toast" id="toast" role="status"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
@@ -145,7 +158,10 @@ const F = [
   ['recuo','Custo de recuo'],['ataques','Ataques / habilidades',2]
 ];
 const COND = ['NM - Quase nova','LP - Pouco jogada','MP - Moderadamente jogada','HP - Muito jogada','DMG - Danificada'];
-const LS = 'tcgscan.v1', LSQ = 'tcgscan.quick';
+const LS = 'tcgscan.v1', LSQ = 'tcgscan.quick', LSK = 'tcgscan.key';
+const SDK_URL = 'https://cdn.jsdelivr.net/npm/@anthropic-ai/sdk@1.12.0/+esm';
+const MODEL = 'claude-opus-5-5';
+const inClaude = () => !!(window.claude && window.claude.use);
 let items = [], col = null, sample = null, sampleImg = false, downloads = null, local = true;
 let cur = null; // carta em edição
 
@@ -263,18 +279,72 @@ Responda SOMENTE com um objeto JSON, sem texto fora dele, com estas chaves (use 
 {"reconhecida":true,"confianca":"alta|media|baixa","nome":"como impresso","numero":"ex.: 025/198","colecao":"nome oficial em inglês; se a carta for em português, acrescente o nome em português entre parênteses","codigo":"código da coleção","serie":"ex.: Scarlet & Violet","ano":"ano de lançamento","raridade":"ex.: Comum, Incomum, Rara, Rara Holo, Double Rare, Ultra Rare, Illustration Rare, Special Illustration Rare, Hyper Rare, Promo","variante":"Normal, Holo, Reverse Holo, Full Art, Arte Alternativa, Gold...","categoria":"Pokémon, Treinador (com subtipo) ou Energia","tipo":"tipo de energia","hp":"","estagio":"Básico, Estágio 1, Estágio 2, ex, V, VSTAR, VMAX...","idioma":"idioma da impressão","regulacao":"","ilustrador":"","fraqueza":"","resistencia":"","recuo":"número","ataques":"nome e dano de cada ataque ou habilidade, separados por '; '","observacao":"dúvidas, ou por que não foi reconhecida"}
 Se a imagem não mostrar uma carta de Pokémon TCG, use "reconhecida": false.`;
 
+/* Esquema da resposta da API (saída estruturada) */
+const SCHEMA = { type: 'object', additionalProperties: false,
+  required: ['reconhecida', 'confianca', 'observacao', ...F.map(f => f[0])],
+  properties: { reconhecida: { type: 'boolean' }, confianca: { type: 'string', enum: ['alta', 'media', 'baixa'] }, observacao: { type: 'string' },
+    ...Object.fromEntries(F.map(f => [f[0], { type: 'string' }])) } };
+
+const apiKey = () => (lsGet(LSK) || '').trim();
+const engine = () => (sample && sampleImg) ? 'claude' : (!inClaude() && apiKey()) ? 'api' : null;
+let sdk = null, client = null, clientKey = '';
+
+/* Dentro do claude.ai: capacidade sample */
+async function viaClaude(img) {
+  const blob = await new Promise(r => scaled(img, 1400).toBlob(r, 'image/jpeg', .86));
+  const r = await sample(PROMPT, { images: [blob], modelTier: 'default' });
+  const m = (r.text || '').match(/\{[\s\S]*\}/); if (!m) throw new Error('parse');
+  return JSON.parse(m[0]);
+}
+/* Fora do claude.ai: SDK oficial com a chave do usuário */
+async function viaApi(img) {
+  if (!sdk) sdk = await import(SDK_URL);
+  const key = apiKey();
+  if (!client || clientKey !== key) { client = new sdk.Anthropic({ apiKey: key, dangerouslyAllowBrowser: true }); clientKey = key; }
+  const data = scaled(img, 1400).toDataURL('image/jpeg', .86).split(',')[1];
+  const resp = await client.beta.messages.create({
+    model: MODEL,
+    max_tokens: 16000,
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    output_config: { effort: 'medium', format: { type: 'json_schema', schema: SCHEMA } },
+    messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+      { type: 'text', text: PROMPT }
+    ] }]
+  });
+  if (resp.stop_reason === 'refusal') throw { code: 'refusal' };
+  if (resp.stop_reason === 'max_tokens') throw new Error('parse');
+  const text = resp.content.filter(b => b.type === 'text').map(b => b.text).join('');
+  return JSON.parse(text);
+}
+function errMsg(e) {
+  const E = sdk || {};
+  if (E.AuthenticationError && e instanceof E.AuthenticationError) return 'Chave da API inválida. Confira em Configurar reconhecimento automático.';
+  if (E.PermissionDeniedError && e instanceof E.PermissionDeniedError) return 'Essa chave não tem permissão para usar o modelo.';
+  if (E.RateLimitError && e instanceof E.RateLimitError) return 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.';
+  if (E.BadRequestError && e instanceof E.BadRequestError) return /credit|balance/i.test(e.message || '') ? 'Sem créditos na conta da API. Adicione créditos no console da Anthropic.' : 'A API recusou a imagem. Tente outra foto.';
+  if (E.APIConnectionError && e instanceof E.APIConnectionError) return 'Sem conexão com a API. Verifique a internet.';
+  if (E.APIError && e instanceof E.APIError) return 'A API está indisponível no momento. Tente de novo.';
+  const code = e && e.code;
+  if (code === 'rate_limited') return 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.';
+  if (code === 'not_granted') return 'Permissão para reconhecer cartas não concedida. Preencha os dados manualmente.';
+  if (code === 'refusal') return 'O modelo não analisou essa imagem. Tente outra foto ou preencha os dados.';
+  if (!sdk && engine() === 'api') return 'Não consegui carregar o SDK da Anthropic. Verifique a internet.';
+  return 'Não consegui ler a carta. Tente de novo ou preencha os dados.';
+}
+
 async function handleFile(f) {
   if (!f) return;
   let img; try { img = await loadImg(f); } catch { status('Não consegui abrir essa imagem. Tente outra foto.', true); return; }
   const prev = $('#prev'); prev.src = img.src; prev.hidden = false; $('#hint').hidden = true;
   const thumb = scaled(img, 220).toDataURL('image/jpeg', .7);
-  if (!sample || !sampleImg) { status('O reconhecimento automático não está disponível aqui. Preencha os dados.', true); openSheet({ thumb, qtd: 1 }, { note: 'Reconhecimento indisponível: preencha manualmente.' }); return; }
-  const blob = await new Promise(r => scaled(img, 1400).toBlob(r, 'image/jpeg', .86));
+  const eng = engine();
+  if (!eng) { status('Reconhecimento automático desativado. Preencha os dados ou configure sua chave da API.', true); openSheet({ thumb, qtd: 1 }, { note: 'Reconhecimento desativado: preencha manualmente.' }); return; }
   document.body.classList.add('busy'); status('Reconhecendo a carta…');
   try {
-    const r = await sample(PROMPT, { images: [blob], modelTier: 'default' });
-    const m = (r.text || '').match(/\{[\s\S]*\}/); if (!m) throw new Error('parse');
-    const j = JSON.parse(m[0]); const c = { thumb, qtd: 1 };
+    const j = eng === 'claude' ? await viaClaude(img) : await viaApi(img);
+    const c = { thumb, qtd: 1 };
     for (const [k] of F) c[k] = String(j[k] ?? '').trim().slice(0, 600);
     c.confianca = ['alta', 'media', 'baixa'].includes(j.confianca) ? j.confianca : 'media';
     if (j.reconhecida === false) { status('Não reconheci uma carta nessa foto. Tente com mais luz e a carta inteira no quadro.', true); openSheet(c, { note: String(j.observacao || 'Carta não reconhecida: preencha manualmente.') }); return; }
@@ -283,11 +353,8 @@ async function handleFile(f) {
     if ($('#quickChk').checked && c.confianca === 'alta' && c.nome && c.numero) await addCard(c);
     else openSheet(c, { note: conf + (j.observacao ? ' · ' + String(j.observacao) : '') });
   } catch (e) {
-    const code = e && e.code;
-    const msg = code === 'rate_limited' ? 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.'
-      : code === 'not_granted' ? 'Permissão para reconhecer cartas não concedida. Preencha os dados manualmente.'
-      : 'Não consegui ler a carta. Tente de novo ou preencha os dados.';
-    if (code === 'not_granted') sample = null;
+    const msg = errMsg(e);
+    if (e && e.code === 'not_granted') { sample = null; syncCfg(); }
     status(msg, true); openSheet({ thumb, qtd: 1 }, { note: msg });
   } finally { document.body.classList.remove('busy'); }
 }
@@ -296,7 +363,7 @@ for (const id of ['#cam', '#gal']) $(id).addEventListener('change', e => { const
 /* ---------- exportação ---------- */
 $('#exp').addEventListener('click', async () => {
   if (!items.length) return;
-  if (!downloads) { toast('Download indisponível nesta visualização.'); return; }
+  if (!downloads && inClaude()) { toast('Download indisponível nesta visualização.'); return; }
   const d = new Date(), p = n => String(n).padStart(2, '0'), stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
   const rows = items.map(c => { const o = {}; for (const [k, l] of F) o[l] = c[k] || ''; o['Quantidade'] = +c.qtd || 1; o['Condição'] = c.condicao || COND[0]; o['Observações'] = c.obs || '';
     const t = new Date(c.criado || Date.now()); o['Adicionada em'] = `${p(t.getDate())}/${p(t.getMonth() + 1)}/${t.getFullYear()} ${p(t.getHours())}:${p(t.getMinutes())}`; return o; });
@@ -306,10 +373,15 @@ $('#exp').addEventListener('click', async () => {
     ws['!cols'] = Object.keys(rows[0]).map(k => ({ wch: Math.min(40, Math.max(k.length, ...rows.map(r => String(r[k]).length)) + 2) }));
     ws['!autofilter'] = { ref: ws['!ref'] };
     const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Cartas');
-    filename = `cartas-tcg-${stamp}.xlsx`; data = new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })]);
+    filename = `cartas-tcg-${stamp}.xlsx`; data = new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
   } else {
     const h = Object.keys(rows[0]), q = v => '"' + String(v).replace(/"/g, '""') + '"';
-    filename = `cartas-tcg-${stamp}.csv`; data = '﻿' + [h.map(q).join(';'), ...rows.map(r => h.map(k => q(r[k])).join(';'))].join('\r\n');
+    filename = `cartas-tcg-${stamp}.csv`; data = new Blob(['﻿' + [h.map(q).join(';'), ...rows.map(r => h.map(k => q(r[k])).join(';'))].join('\r\n')], { type: 'text/csv' });
+  }
+  if (!downloads) { // fora do claude.ai: download comum do navegador
+    const a = document.createElement('a'); a.href = URL.createObjectURL(data); a.download = filename;
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    toast('Planilha gerada.'); return;
   }
   try { await downloads.save({ filename, data }); toast('Planilha gerada.'); }
   catch (e) {
@@ -326,12 +398,33 @@ function loadLocal(msg) {
   local = true; try { items = JSON.parse(lsGet(LS) || '[]'); } catch { items = []; }
   $('#store').textContent = msg || 'A lista fica salva só neste navegador.'; render();
 }
+/* chave da API (só fora do claude.ai) */
+function syncCfg() {
+  const eng = engine();
+  $('#cfg').hidden = inClaude();
+  if (eng === 'claude') status('Pronto para escanear.');
+  else if (eng === 'api') status('Pronto para escanear. Reconhecimento pela sua chave da API.');
+  else if (inClaude()) status('Reconhecimento automático indisponível nesta visualização; você pode digitar os dados.', true);
+  else status('Reconhecimento automático desativado. Toque em Configurar para usar sua chave da API, ou digite os dados.', true);
+}
+$('#cfg').addEventListener('click', () => { $('#keyIn').value = apiKey(); $('#keyDel').hidden = !apiKey(); $('#keyDlg').showModal(); });
+$('#keyCancel').addEventListener('click', () => $('#keyDlg').close());
+$('#keyDel').addEventListener('click', () => { try { localStorage.removeItem(LSK); } catch {} client = null; $('#keyDlg').close(); syncCfg(); toast('Chave removida deste navegador.'); });
+$('#keyForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const k = $('#keyIn').value.trim();
+  if (!/^sk-ant-[\w-]{20,}$/.test(k)) { toast('Isso não parece uma chave da API (começa com sk-ant-).'); return; }
+  lsSet(LSK, k);
+  if (apiKey() !== k) { toast('Este navegador não permite salvar a chave.'); return; }
+  $('#keyDlg').close(); syncCfg(); toast('Chave salva. Pode escanear.');
+});
+
 render();
 (async () => {
   const [db, user, s, dl] = await Promise.all(['db', 'user', 'sample', 'downloads'].map(use));
   downloads = dl; sample = s;
   if (sample) { try { const l = sample.limits ? await sample.limits() : { images: true }; sampleImg = !!(l && l.images); } catch { sampleImg = false; } }
-  if (!sampleImg) status('Reconhecimento automático indisponível nesta visualização; você pode digitar os dados.', true);
+  syncCfg();
   const uid = db && user ? await user.id() : null;
   if (!uid) { loadLocal(); return; }
   col = db.doc('data/users/' + uid + '/colecao').collection('cartas'); local = false;
