@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scanner de Cartas TCG</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@600;700&family=Nunito+Sans:opsz,wght@6..12,400;6..12,600;6..12,800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: ferramenta de colecionador, direta e rápida de usar com uma mão.
+   IDEA: o visor de um scanner de cartas, com o formato exato de uma carta (63x88).
+   PICTURE: o visor grande no topo; a foto escaneada ocupa a moldura da carta.
+   COLOUR and TYPE: faixa vermelha de ponta a ponta, fundo claro, amarelo como acento; Chakra Petch + Nunito Sans.
+   LAYOUT: celular: visor, botões, lista; acima de 900px: visor fixo à esquerda, lista à direita. */
+:root{color-scheme:light dark;--bg:light-dark(#fbfaf7,#121016);--card:light-dark(#fff,#1d1a23);--ink:light-dark(#16161d,#f2eff6);--mut:light-dark(#5d5a66,#aaa5b4);--line:light-dark(#e4e0d8,#302b38);--red:#d62828;--redk:light-dark(#b41e1e,#ef5350);--yel:#ffd23f;--soft:light-dark(#f3f0ea,#26222d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Nunito Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,.num{font-family:"Chakra Petch",system-ui,sans-serif}
+button,input,select,textarea{font:inherit;color:inherit}
+.top{background:var(--red);color:#fff;padding:18px max(5vw,16px) 22px}
+.top h1{margin:0;font-size:clamp(26px,6vw,36px);line-height:1.05;letter-spacing:.01em}
+.top p{margin:4px 0 0;opacity:.9;font-size:15px}
+.stats{display:flex;gap:18px;margin-top:12px;flex-wrap:wrap}
+.stats b{font-family:"Chakra Petch";font-size:24px;display:block;line-height:1}
+.stats span{font-size:13px;opacity:.85}
+.wrap{max-width:1240px;margin:0 auto;padding:0 max(5vw,16px) 48px;display:grid;gap:28px}
+@media(min-width:900px){.wrap{grid-template-columns:minmax(0,380px) minmax(0,1fr);align-items:start}.scan{position:sticky;top:16px}}
+.scan{display:grid;justify-items:center;gap:14px;margin-top:-6px;padding-top:22px}
+.vf{position:relative;width:min(70vw,290px);aspect-ratio:63/88;border-radius:16px;background:var(--soft);display:grid;place-items:center;cursor:pointer;overflow:hidden;box-shadow:0 18px 40px -18px rgb(0 0 0/.45)}
+.vf img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.vf .hint{text-align:center;color:var(--mut);padding:20px;font-weight:600}
+.vf .hint svg{display:block;margin:0 auto 10px}
+.vf>svg.corners{position:absolute;inset:8px;width:calc(100% - 16px);height:calc(100% - 16px);pointer-events:none;z-index:2}
+.vf .beam{position:absolute;left:0;right:0;height:3px;background:var(--yel);box-shadow:0 0 18px 4px rgb(255 210 63/.7);top:0;display:none;z-index:3}
+.busy .vf .beam{display:block;animation:sweep 1.6s ease-in-out infinite alternate}
+.busy .vf img{filter:saturate(.6) brightness(.85)}
+@keyframes sweep{to{top:calc(100% - 3px)}}
+@media(prefers-reduced-motion:reduce){.busy .vf .beam{animation:none;top:50%}}
+.status{min-height:24px;font-size:15px;color:var(--mut);text-align:center;max-width:340px}
+.status.err{color:var(--redk)}
+.btns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;width:min(100%,340px)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;padding:10px 16px;border-radius:12px;border:1.5px solid var(--line);background:var(--card);font-weight:800;cursor:pointer;text-align:center}
+.btn.pri{grid-column:1/-1;background:var(--yel);border-color:#e5b800;color:#1a1500;font-size:18px;min-height:58px}
+.btn.red{background:var(--red);border-color:var(--red);color:#fff}
+.btn.ghost{background:transparent}
+.btn:disabled{opacity:.5;cursor:default}
+.btn:focus-visible,.vf:focus-within,input:focus-visible,select:focus-visible,textarea:focus-visible,.row:focus-visible{outline:3px solid #2f6fed;outline-offset:2px}
+.quick{display:flex;align-items:center;gap:10px;font-size:15px;color:var(--mut);cursor:pointer}
+.quick input{width:22px;height:22px;accent-color:var(--red)}
+.sr{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+.list{padding-top:22px}
+.lh{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.lh h2{margin:0;font-size:28px;line-height:1.05}
+.tools{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+.tools input{flex:1 1 200px;min-height:46px;border-radius:12px;border:1.5px solid var(--line);background:var(--card);padding:8px 14px;font-size:16px}
+.rows{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:56px minmax(0,1fr) auto;gap:12px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px;cursor:pointer}
+.row img,.row .ph{width:56px;aspect-ratio:63/88;border-radius:6px;object-fit:cover;background:var(--soft)}
+.row h3{margin:0;font-size:17px;line-height:1.2;overflow-wrap:anywhere}
+.row .meta{font-size:14px;color:var(--mut);overflow-wrap:anywhere}
+.chip{display:inline-block;font-size:13px;font-weight:700;padding:1px 8px;border-radius:99px;background:var(--soft);margin-top:4px;margin-right:4px}
+.chip.low{background:light-dark(#fde7e7,#4a1e22);color:var(--redk)}
+.qty{display:flex;align-items:center;gap:4px}
+.qty button{width:44px;height:44px;border-radius:10px;border:1.5px solid var(--line);background:transparent;font-size:22px;font-weight:800;cursor:pointer}
+.qty .num{min-width:26px;text-align:center;font-size:20px}
+.empty{border:2px dashed var(--line);border-radius:16px;padding:28px 20px;text-align:center;color:var(--mut)}
+.foot{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+.note{font-size:13px;color:var(--mut);margin-top:14px}
+dialog{border:0;padding:0;background:var(--card);color:var(--ink);border-radius:20px;width:min(640px,100vw - 16px);max-height:calc(100dvh - 16px)}
+dialog::backdrop{background:rgb(10 8 14/.6)}
+.sh{display:grid;gap:14px;padding:18px}
+.shh{display:grid;grid-template-columns:84px minmax(0,1fr);gap:14px;align-items:center}
+.shh img,.shh .ph{width:84px;aspect-ratio:63/88;border-radius:8px;object-fit:cover;background:var(--soft)}
+.shh h2{margin:0;font-size:24px;line-height:1.1}
+.conf{font-size:14px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px}
+.grid label{display:grid;gap:3px;font-size:13px;font-weight:700;color:var(--mut)}
+.grid .full{grid-column:1/-1}
+.grid input,.grid select,.grid textarea{min-height:44px;border-radius:10px;border:1.5px solid var(--line);background:var(--bg);padding:8px 10px;font-size:16px;font-weight:400;color:var(--ink)}
+.grid textarea{min-height:64px;resize:vertical}
+.acts{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;position:sticky;bottom:0;background:var(--card);padding:12px 18px;border-top:1px solid var(--line)}
+.acts .sp{flex:1}
+.toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:12px;font-weight:700;max-width:calc(100vw - 32px);opacity:0;pointer-events:none;transition:opacity .2s;z-index:9}
+.toast.on{opacity:1}
+@media(max-width:420px){.grid{grid-template-columns:minmax(0,1fr)}.row{grid-template-columns:48px minmax(0,1fr)}.row img,.row .ph{width:48px}.qty{grid-column:2}}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>Scanner de Cartas TCG</h1>
+  <p>Fotografe uma carta de Pokémon TCG e ela entra na sua lista com coleção, número e raridade.</p>
+  <div class="stats"><div><b id="sTot">0</b><span>cartas</span></div><div><b id="sUni">0</b><span>únicas</span></div><div><b id="sSet">0</b><span>coleções</span></div></div>
+</header>
+<main class="wrap">
+  <section class="scan" id="scan">
+    <label class="vf" for="cam" aria-label="Abrir a câmera e escanear uma carta">
+      <div class="hint" id="hint"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Toque para abrir a câmera<br>e enquadre a carta inteira</div>
+      <img id="prev" alt="" hidden>
+      <svg class="corners" viewBox="0 0 100 140" preserveAspectRatio="none" fill="none" stroke="#ffd23f" stroke-width="2.4" vector-effect="non-scaling-stroke"><path d="M2 16V2h14M84 2h14v14M98 124v14H84M16 138H2v-14" vector-effect="non-scaling-stroke"/></svg>
+      <div class="beam"></div>
+    </label>
+    <input class="sr" type="file" id="cam" accept="image/*" capture="environment">
+    <input class="sr" type="file" id="gal" accept="image/*">
+    <div class="status" id="status" role="status" aria-live="polite">Pronto para escanear.</div>
+    <div class="btns">
+      <label class="btn pri" for="cam"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Escanear carta</label>
+      <label class="btn" for="gal">Da galeria</label>
+      <button class="btn" id="manual" type="button">Digitar</button>
+    </div>
+    <label class="quick"><input type="checkbox" id="quickChk"> Adicionar direto quando o reconhecimento for seguro</label>
+  </section>
+
+  <section class="list">
+    <div class="lh"><h2>Minha lista</h2><button class="btn red" id="exp" type="button">Exportar Excel</button></div>
+    <div class="tools"><input id="q" type="search" placeholder="Buscar por nome, coleção ou número" aria-label="Buscar na lista"></div>
+    <div class="rows" id="rows"></div>
+    <div class="foot"><button class="btn ghost" id="clear" type="button">Limpar lista</button></div>
+    <p class="note" id="store">Carregando sua lista…</p>
+  </section>
+</main>
+
+<dialog id="sheet"><form method="dialog" id="form">
+  <div class="sh">
+    <div class="shh"><div id="shImg"></div><div><h2 id="shTitle">Carta</h2><div class="conf" id="shConf"></div></div></div>
+    <div class="grid" id="fields"></div>
+  </div>
+  <div class="acts"><button class="btn ghost" type="button" id="del" hidden>Excluir</button><span class="sp"></span><button class="btn" type="button" id="cancel">Cancelar</button><button class="btn red" type="submit" id="ok">Adicionar</button></div>
+</form></dialog>
+
+<dialog id="ask"><div class="sh"><h2 id="askT" style="margin:0;font-size:22px">Confirmar</h2><p id="askP" style="margin:0"></p></div>
+  <div class="acts"><span class="sp"></span><button class="btn" type="button" id="askNo">Cancelar</button><button class="btn red" type="button" id="askYes">Confirmar</button></div></dialog>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+<script>
+{
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const F = [
+  ['nome','Nome',1],['numero','Número'],['colecao','Coleção',1],['codigo','Código da coleção'],['serie','Série'],['ano','Ano'],
+  ['raridade','Raridade'],['variante','Variante'],['categoria','Categoria'],['tipo','Tipo'],['hp','HP'],['estagio','Estágio'],
+  ['idioma','Idioma'],['regulacao','Marca de regulação'],['ilustrador','Ilustrador'],['fraqueza','Fraqueza'],['resistencia','Resistência'],
+  ['recuo','Custo de recuo'],['ataques','Ataques / habilidades',2]
+];
+const COND = ['NM - Quase nova','LP - Pouco jogada','MP - Moderadamente jogada','HP - Muito jogada','DMG - Danificada'];
+const LS = 'tcgscan.v1', LSQ = 'tcgscan.quick';
+let items = [], col = null, sample = null, sampleImg = false, downloads = null, local = true;
+let cur = null; // carta em edição
+
+const use = n => (window.claude && window.claude.use) ? window.claude.use(n).catch(() => null) : Promise.resolve(null);
+const toastEl = $('#toast'); let tt;
+const toast = m => { toastEl.textContent = m; toastEl.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => toastEl.classList.remove('on'), 2600); };
+const status = (m, err) => { const s = $('#status'); s.textContent = m; s.classList.toggle('err', !!err); };
+const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const keyOf = c => [c.codigo || c.colecao, c.numero, c.variante, c.idioma, c.condicao].map(x => String(x || '').trim().toLowerCase()).join('|');
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const safeThumb = t => typeof t === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(t) ? t : '';
+
+/* ---------- lista ---------- */
+function render() {
+  const q = $('#q').value.trim().toLowerCase();
+  const vis = items.filter(c => !q || [c.nome, c.colecao, c.codigo, c.numero, c.raridade].join(' ').toLowerCase().includes(q));
+  $('#sTot').textContent = items.reduce((a, c) => a + (+c.qtd || 1), 0);
+  $('#sUni').textContent = items.length;
+  $('#sSet').textContent = new Set(items.map(c => (c.codigo || c.colecao || '').toLowerCase()).filter(Boolean)).size;
+  $('#exp').disabled = !items.length;
+  if (!items.length) { $('#rows').innerHTML = '<div class="empty">Nenhuma carta ainda. Toque em <b>Escanear carta</b> e fotografe a primeira.</div>'; return; }
+  if (!vis.length) { $('#rows').innerHTML = '<div class="empty">Nada encontrado para essa busca.</div>'; return; }
+  $('#rows').innerHTML = vis.map(c => {
+    const th = safeThumb(c.thumb);
+    const meta = [c.colecao, c.codigo && '(' + c.codigo + ')', c.numero && 'nº ' + c.numero].filter(Boolean).join(' ');
+    return `<div class="row" tabindex="0" data-id="${esc(c.id)}">
+      ${th ? `<img src="${esc(th)}" alt="">` : '<div class="ph"></div>'}
+      <div><h3>${esc(c.nome || 'Sem nome')}</h3><div class="meta">${esc(meta || 'Coleção não identificada')}</div>
+      ${c.raridade ? `<span class="chip">${esc(c.raridade)}</span>` : ''}${c.variante && c.variante !== 'Normal' ? `<span class="chip">${esc(c.variante)}</span>` : ''}${c.confianca === 'baixa' ? '<span class="chip low">Conferir</span>' : ''}</div>
+      <div class="qty"><button type="button" data-q="-1" aria-label="Diminuir">−</button><span class="num">${esc(+c.qtd || 1)}</span><button type="button" data-q="1" aria-label="Aumentar">+</button></div>
+    </div>`;
+  }).join('');
+}
+
+async function persist(c) {
+  const { id, ...data } = c;
+  if (!local && col) {
+    try { await col.doc(id).set(data); return true; }
+    catch (e) {
+      if (data.thumb && e && e.code === 'quota_exceeded') { try { delete data.thumb; await col.doc(id).set(data); return true; } catch {} }
+      toast(e && e.code === 'quota_exceeded' ? 'Espaço de armazenamento cheio.' : 'Não foi possível salvar. Tente de novo.');
+      return false;
+    }
+  }
+  const i = items.findIndex(x => x.id === id); if (i < 0) items.unshift(c); else items[i] = c;
+  lsSet(LS, JSON.stringify(items)); render(); return true;
+}
+async function removeCard(id) {
+  if (!local && col) { try { await col.doc(id).delete(); } catch { toast('Não foi possível excluir.'); } return; }
+  items = items.filter(x => x.id !== id); lsSet(LS, JSON.stringify(items)); render();
+}
+async function addCard(c) {
+  const dup = items.find(x => x.id !== c.id && keyOf(x) === keyOf(c) && (c.numero || c.nome));
+  if (dup && !c.id) { const ok = await persist({ ...dup, qtd: (+dup.qtd || 1) + (+c.qtd || 1) }); if (ok) toast(`${dup.nome || 'Carta'} já estava na lista: quantidade somada.`); return; }
+  const card = { ...c, id: c.id || newId(), criado: c.criado || Date.now() };
+  if (await persist(card)) toast(`${card.nome || 'Carta'} adicionada.`);
+}
+
+$('#rows').addEventListener('click', e => {
+  const row = e.target.closest('.row'); if (!row) return;
+  const c = items.find(x => x.id === row.dataset.id); if (!c) return;
+  const b = e.target.closest('[data-q]');
+  if (b) { const q = (+c.qtd || 1) + (+b.dataset.q); if (q < 1) { confirmAsk('Remover carta', `Remover ${c.nome || 'esta carta'} da lista?`, () => removeCard(c.id)); return; } persist({ ...c, qtd: q }); return; }
+  openSheet(c, { edit: true });
+});
+$('#rows').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.classList.contains('row')) e.target.click(); });
+$('#q').addEventListener('input', render);
+
+/* ---------- formulário ---------- */
+function openSheet(c, o = {}) {
+  cur = { ...c };
+  const th = safeThumb(c.thumb);
+  $('#shImg').innerHTML = th ? `<img src="${esc(th)}" alt="">` : '<div class="ph"></div>';
+  $('#shTitle').textContent = o.edit ? 'Editar carta' : (c.nome ? c.nome : 'Nova carta');
+  $('#shConf').textContent = o.note || (o.edit ? 'Altere o que precisar e salve.' : 'Confira os dados antes de adicionar.');
+  $('#fields').innerHTML = F.map(([k, l, w]) => `<label class="${w ? 'full' : ''}">${esc(l)}${w === 2
+    ? `<textarea name="${k}">${esc(c[k])}</textarea>` : `<input name="${k}" value="${esc(c[k])}" autocomplete="off">`}</label>`).join('')
+    + `<label>Quantidade<input name="qtd" type="number" min="1" inputmode="numeric" value="${esc(+c.qtd || 1)}"></label>`
+    + `<label>Condição<select name="condicao">${COND.map(x => `<option${x === (c.condicao || COND[0]) ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></label>`
+    + `<label class="full">Observações<textarea name="obs">${esc(c.obs)}</textarea></label>`;
+  $('#ok').textContent = o.edit ? 'Salvar' : 'Adicionar';
+  $('#del').hidden = !o.edit;
+  $('#sheet').showModal();
+}
+$('#form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const fd = new FormData($('#form')); const c = { ...cur };
+  for (const [k, v] of fd) c[k] = String(v).trim().slice(0, 600);
+  c.qtd = Math.max(1, parseInt(c.qtd) || 1);
+  $('#sheet').close();
+  if (c.id) { if (await persist(c)) toast('Carta atualizada.'); } else await addCard(c);
+});
+$('#cancel').addEventListener('click', () => $('#sheet').close());
+$('#del').addEventListener('click', () => { const c = cur; $('#sheet').close(); confirmAsk('Excluir carta', `Excluir ${c.nome || 'esta carta'} da lista?`, () => removeCard(c.id)); });
+$('#manual').addEventListener('click', () => openSheet({ qtd: 1 }, { note: 'Preencha os dados da carta.' }));
+
+let askFn = null;
+function confirmAsk(t, p, fn) { $('#askT').textContent = t; $('#askP').textContent = p; askFn = fn; $('#ask').showModal(); }
+$('#askNo').addEventListener('click', () => $('#ask').close());
+$('#askYes').addEventListener('click', () => { $('#ask').close(); if (askFn) askFn(); askFn = null; });
+$('#clear').addEventListener('click', () => { if (!items.length) return; confirmAsk('Limpar lista', `Remover as ${items.length} cartas da lista? Isso não pode ser desfeito.`, async () => { for (const c of [...items]) await removeCard(c.id); toast('Lista limpa.'); }); });
+
+/* ---------- imagem e reconhecimento ---------- */
+const loadImg = f => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error('img')); i.src = URL.createObjectURL(f); });
+function scaled(img, max) {
+  const r = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+  const cv = document.createElement('canvas'); cv.width = Math.round(img.naturalWidth * r); cv.height = Math.round(img.naturalHeight * r);
+  cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); return cv;
+}
+const PROMPT = `Você é especialista em cartas do Pokémon Estampas Ilustradas (Pokémon TCG). Identifique a carta da foto.
+Leia com atenção o rodapé: número da carta (ex.: 025/198), código da coleção impresso (ex.: SVI, PAL, OBF, MEW), marca de regulação (letra num quadrado, ex.: G), símbolo de raridade (círculo = comum, losango = incomum, estrela = rara) e o ilustrador.
+Use o número, o total da coleção, o código e o símbolo da coleção para determinar a coleção oficial, a série e o ano. Observe se a carta é holográfica, reverse holo, full art ou arte alternativa.
+Responda SOMENTE com um objeto JSON, sem texto fora dele, com estas chaves (use "" quando não souber; não invente):
+{"reconhecida":true,"confianca":"alta|media|baixa","nome":"como impresso","numero":"ex.: 025/198","colecao":"nome oficial em inglês; se a carta for em português, acrescente o nome em português entre parênteses","codigo":"código da coleção","serie":"ex.: Scarlet & Violet","ano":"ano de lançamento","raridade":"ex.: Comum, Incomum, Rara, Rara Holo, Double Rare, Ultra Rare, Illustration Rare, Special Illustration Rare, Hyper Rare, Promo","variante":"Normal, Holo, Reverse Holo, Full Art, Arte Alternativa, Gold...","categoria":"Pokémon, Treinador (com subtipo) ou Energia","tipo":"tipo de energia","hp":"","estagio":"Básico, Estágio 1, Estágio 2, ex, V, VSTAR, VMAX...","idioma":"idioma da impressão","regulacao":"","ilustrador":"","fraqueza":"","resistencia":"","recuo":"número","ataques":"nome e dano de cada ataque ou habilidade, separados por '; '","observacao":"dúvidas, ou por que não foi reconhecida"}
+Se a imagem não mostrar uma carta de Pokémon TCG, use "reconhecida": false.`;
+
+async function handleFile(f) {
+  if (!f) return;
+  let img; try { img = await loadImg(f); } catch { status('Não consegui abrir essa imagem. Tente outra foto.', true); return; }
+  const prev = $('#prev'); prev.src = img.src; prev.hidden = false; $('#hint').hidden = true;
+  const thumb = scaled(img, 220).toDataURL('image/jpeg', .7);
+  if (!sample || !sampleImg) { status('O reconhecimento automático não está disponível aqui. Preencha os dados.', true); openSheet({ thumb, qtd: 1 }, { note: 'Reconhecimento indisponível: preencha manualmente.' }); return; }
+  const blob = await new Promise(r => scaled(img, 1400).toBlob(r, 'image/jpeg', .86));
+  document.body.classList.add('busy'); status('Reconhecendo a carta…');
+  try {
+    const r = await sample(PROMPT, { images: [blob], modelTier: 'default' });
+    const m = (r.text || '').match(/\{[\s\S]*\}/); if (!m) throw new Error('parse');
+    const j = JSON.parse(m[0]); const c = { thumb, qtd: 1 };
+    for (const [k] of F) c[k] = String(j[k] ?? '').trim().slice(0, 600);
+    c.confianca = ['alta', 'media', 'baixa'].includes(j.confianca) ? j.confianca : 'media';
+    if (j.reconhecida === false) { status('Não reconheci uma carta nessa foto. Tente com mais luz e a carta inteira no quadro.', true); openSheet(c, { note: String(j.observacao || 'Carta não reconhecida: preencha manualmente.') }); return; }
+    const conf = { alta: 'Confiança alta', media: 'Confiança média: confira os dados', baixa: 'Confiança baixa: confira os dados' }[c.confianca];
+    status(`${c.nome || 'Carta'} · ${c.colecao || 'coleção?'} ${c.numero || ''}`.trim());
+    if ($('#quickChk').checked && c.confianca === 'alta' && c.nome && c.numero) await addCard(c);
+    else openSheet(c, { note: conf + (j.observacao ? ' · ' + String(j.observacao) : '') });
+  } catch (e) {
+    const code = e && e.code;
+    const msg = code === 'rate_limited' ? 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.'
+      : code === 'not_granted' ? 'Permissão para reconhecer cartas não concedida. Preencha os dados manualmente.'
+      : 'Não consegui ler a carta. Tente de novo ou preencha os dados.';
+    if (code === 'not_granted') sample = null;
+    status(msg, true); openSheet({ thumb, qtd: 1 }, { note: msg });
+  } finally { document.body.classList.remove('busy'); }
+}
+for (const id of ['#cam', '#gal']) $(id).addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; handleFile(f); });
+
+/* ---------- exportação ---------- */
+$('#exp').addEventListener('click', async () => {
+  if (!items.length) return;
+  if (!downloads) { toast('Download indisponível nesta visualização.'); return; }
+  const d = new Date(), p = n => String(n).padStart(2, '0'), stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  const rows = items.map(c => { const o = {}; for (const [k, l] of F) o[l] = c[k] || ''; o['Quantidade'] = +c.qtd || 1; o['Condição'] = c.condicao || COND[0]; o['Observações'] = c.obs || '';
+    const t = new Date(c.criado || Date.now()); o['Adicionada em'] = `${p(t.getDate())}/${p(t.getMonth() + 1)}/${t.getFullYear()} ${p(t.getHours())}:${p(t.getMinutes())}`; return o; });
+  let filename, data;
+  if (window.XLSX) {
+    const ws = XLSX.utils.json_to_sheet(rows);
+    ws['!cols'] = Object.keys(rows[0]).map(k => ({ wch: Math.min(40, Math.max(k.length, ...rows.map(r => String(r[k]).length)) + 2) }));
+    ws['!autofilter'] = { ref: ws['!ref'] };
+    const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Cartas');
+    filename = `cartas-tcg-${stamp}.xlsx`; data = new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })]);
+  } else {
+    const h = Object.keys(rows[0]), q = v => '"' + String(v).replace(/"/g, '""') + '"';
+    filename = `cartas-tcg-${stamp}.csv`; data = '﻿' + [h.map(q).join(';'), ...rows.map(r => h.map(k => q(r[k])).join(';'))].join('\r\n');
+  }
+  try { await downloads.save({ filename, data }); toast('Planilha gerada.'); }
+  catch (e) {
+    const c = e && e.code;
+    if (c === 'declined') return;
+    toast(c === 'host_unavailable' ? 'Este app não salva arquivos: abra a página no navegador para exportar.' : c === 'rate_limited' ? 'Aguarde um instante e tente de novo.' : 'Não foi possível gerar o arquivo.');
+  }
+});
+
+/* ---------- início ---------- */
+$('#quickChk').checked = lsGet(LSQ) === '1';
+$('#quickChk').addEventListener('change', e => lsSet(LSQ, e.target.checked ? '1' : '0'));
+function loadLocal(msg) {
+  local = true; try { items = JSON.parse(lsGet(LS) || '[]'); } catch { items = []; }
+  $('#store').textContent = msg || 'A lista fica salva só neste navegador.'; render();
+}
+render();
+(async () => {
+  const [db, user, s, dl] = await Promise.all(['db', 'user', 'sample', 'downloads'].map(use));
+  downloads = dl; sample = s;
+  if (sample) { try { const l = sample.limits ? await sample.limits() : { images: true }; sampleImg = !!(l && l.images); } catch { sampleImg = false; } }
+  if (!sampleImg) status('Reconhecimento automático indisponível nesta visualização; você pode digitar os dados.', true);
+  const uid = db && user ? await user.id() : null;
+  if (!uid) { loadLocal(); return; }
+  col = db.doc('data/users/' + uid + '/colecao').collection('cartas'); local = false;
+  const timer = setTimeout(() => { $('#store').textContent = 'Não consegui carregar sua lista ainda. Verifique a conexão.'; }, 10000);
+  col.onSnapshot(snap => {
+    if (!snap.metadata.fromCache) clearTimeout(timer);
+    items = snap.docs.map(d => ({ ...d.data(), id: d.id })).sort((a, b) => (b.criado || 0) - (a.criado || 0));
+    $('#store').textContent = 'Sua lista fica salva na sua conta e só você a vê.'; render();
+  }, () => { clearTimeout(timer); loadLocal('Não foi possível acessar o armazenamento da conta; a lista fica salva só neste navegador.'); });
+})();
+}
+</script>
+</body>
+</html>
