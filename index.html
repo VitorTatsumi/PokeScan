@@ -111,7 +111,7 @@ dialog::backdrop{background:rgb(10 8 14/.6)}
       <button class="btn" id="manual" type="button">Digitar</button>
     </div>
     <label class="quick"><input type="checkbox" id="quickChk"> Adicionar direto quando o reconhecimento for seguro</label>
-    <button class="link" id="cfg" type="button" hidden>Configurar reconhecimento automático</button>
+    <button class="link" id="cfg" type="button" hidden>Usar chave da API (opcional)</button>
   </section>
 
   <section class="list">
@@ -136,8 +136,8 @@ dialog::backdrop{background:rgb(10 8 14/.6)}
 
 <dialog id="keyDlg"><form id="keyForm">
   <div class="sh">
-    <h2 style="margin:0;font-size:22px">Reconhecimento automático</h2>
-    <p style="margin:0">Fora do Claude, o app reconhece as cartas pela API da Anthropic usando uma chave sua. A chave fica salva só neste navegador e só é enviada para api.anthropic.com.</p>
+    <h2 style="margin:0;font-size:22px">Chave da API (opcional)</h2>
+    <p style="margin:0">Sem chave, o app lê o número e o nome da carta no próprio aparelho e busca os dados no banco gratuito TCGdex. Com uma chave da Anthropic, o Claude analisa a foto inteira, o que ajuda com fotos ruins e com a variante (holo, reverse). A chave fica salva só neste navegador e só é enviada para api.anthropic.com.</p>
     <p class="conf" style="margin:0">Crie a chave em <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>, em API Keys. Cada leitura custa cerca de US$ 0,03 a 0,05 na sua conta da API. Não salve a chave em aparelhos de outras pessoas.</p>
     <div class="grid"><label class="full">Chave da API<input id="keyIn" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-..."></label></div>
   </div>
@@ -243,9 +243,18 @@ function openSheet(c, o = {}) {
     + `<label>Quantidade<input name="qtd" type="number" min="1" inputmode="numeric" value="${esc(+c.qtd || 1)}"></label>`
     + `<label>Condição<select name="condicao">${COND.map(x => `<option${x === (c.condicao || COND[0]) ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select></label>`
     + `<label class="full">Observações<textarea name="obs">${esc(c.obs)}</textarea></label>`;
+  if (o.alts && o.alts.length > 1) {
+    $('#fields').insertAdjacentHTML('afterbegin', `<label class="full">Outras correspondências<select id="altSel">${o.alts.map(a =>
+      `<option value="${esc(a.id)}"${a.id === c.tcgId ? ' selected' : ''}>${esc(a.label)}</option>`).join('')}</select></label>`);
+    $('#altSel').addEventListener('change', async e => {
+      const a = o.alts.find(x => x.id === e.target.value); $('#shConf').textContent = 'Carregando essa versão…';
+      try { const f = await fromTcgdex(a.id, cur.idioma, a.total); openSheet({ ...cur, ...f, confianca: 'media' }, { ...o, note: 'Versão escolhida por você.' }); }
+      catch { $('#shConf').textContent = 'Não consegui carregar essa versão. Verifique a internet.'; }
+    });
+  }
   $('#ok').textContent = o.edit ? 'Salvar' : 'Adicionar';
   $('#del').hidden = !o.edit;
-  $('#sheet').showModal();
+  if (!$('#sheet').open) $('#sheet').showModal();
 }
 $('#form').addEventListener('submit', async e => {
   e.preventDefault();
@@ -286,8 +295,153 @@ const SCHEMA = { type: 'object', additionalProperties: false,
     ...Object.fromEntries(F.map(f => [f[0], { type: 'string' }])) } };
 
 const apiKey = () => (lsGet(LSK) || '').trim();
-const engine = () => (sample && sampleImg) ? 'claude' : (!inClaude() && apiKey()) ? 'api' : null;
+const engine = () => (sample && sampleImg) ? 'claude' : inClaude() ? null : apiKey() ? 'api' : 'free';
 let sdk = null, client = null, clientKey = '';
+
+/* ---------- leitura gratuita: OCR no aparelho + banco TCGdex ---------- */
+const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js';
+const TCG = 'https://api.tcgdex.net/v2';
+let worker = null, setList = null; const setCache = {};
+async function getJSON(u, tries = 2) {
+  let r; try { r = await fetch(u); } catch { if (tries > 1) { await new Promise(ok => setTimeout(ok, 700)); return getJSON(u, tries - 1); } throw { code: 'net' }; }
+  if (!r.ok) { if (r.status >= 500 && tries > 1) return getJSON(u, tries - 1); throw { code: r.status === 404 ? 'notfound' : 'tcgdex' }; }
+  return r.json();
+}
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+function crop(cv, x, y, w, h, k) {
+  const o = document.createElement('canvas'); o.width = w * k; o.height = h * k;
+  o.getContext('2d').drawImage(cv, x, y, w, h, 0, 0, o.width, o.height); return o;
+}
+function prep(cv, inv) { // cinza com mais contraste; inv para texto claro em fundo escuro
+  const x = cv.getContext('2d'), d = x.getImageData(0, 0, cv.width, cv.height), p = d.data;
+  for (let i = 0; i < p.length; i += 4) { let g = (.299 * p[i] + .587 * p[i + 1] + .114 * p[i + 2] - 128) * 1.6 + 128; if (inv) g = 255 - g; p[i] = p[i + 1] = p[i + 2] = g; }
+  x.putImageData(d, 0, 0); return cv;
+}
+async function ocr(img) {
+  if (!worker) {
+    status('Preparando a leitura (só na primeira vez)…');
+    const T = await import(TESS_URL); const cw = T.createWorker || (T.default && T.default.createWorker);
+    worker = await cw('eng', 1, { logger: m => { if (m.status === 'recognizing text') status(`Lendo a carta… ${Math.round(m.progress * 100)}%`); } });
+  }
+  // rodapé em alta resolução e modo de texto esparso; depois a carta inteira para o nome
+  const big = scaled(img, 2400), H = big.height, W = big.width, k = Math.min(3, 2600 / W);
+  const band = () => crop(big, 0, Math.round(H * .8), W, Math.round(H * .2), k);
+  let foot = '';
+  for (const [psm, inv] of [['11', false], ['6', false], ['11', true], ['6', true]]) { // para na primeira leitura com número
+    await worker.setParameters({ tessedit_pageseg_mode: psm });
+    foot += '\n' + (await worker.recognize(prep(band(), inv))).data.text;
+    if (parseNums(foot).length) break;
+  }
+  await worker.setParameters({ tessedit_pageseg_mode: '6' });
+  const cv = scaled(img, 1600);
+  const full = (await worker.recognize(prep(crop(cv, 0, 0, cv.width, cv.height, 1)))).data.text;
+  return { foot, full };
+}
+function parseNums(t) {
+  const fix = s => s.replace(/[Oo]/g, '0').replace(/[Il|]/g, '1');
+  return [...t.matchAll(/((?:TG|GG|SV|RC)?[\dOoIl|]{1,3})\s*\/\s*((?:TG|GG|SV|RC)?[\dOoIl|]{2,3})/g)]
+    .map(m => ({ local: fix(m[1]), total: fix(m[2]) })).filter(n => /\d/.test(n.local));
+}
+const lev = (a, b) => { const d = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) { let p = d[0]; d[0] = i; for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, p + (a[i - 1] === b[j - 1] ? 0 : 1)); p = t; } }
+  return d[b.length]; };
+function nameScore(name, words) { // fração do nome encontrada no texto lido
+  const toks = norm(name).split(/[^a-z0-9]+/).filter(t => t.length >= 2); let hit = 0, all = 0;
+  for (const t of toks) { all += t.length; const tol = t.length >= 8 ? 2 : t.length >= 5 ? 1 : 0; if (words.some(w => Math.abs(w.length - t.length) <= tol && lev(w, t) <= tol)) hit += t.length; }
+  return all ? hit / all : 0;
+}
+const idNorm = s => String(s).toUpperCase().replace(/^([A-Z]*)0+(?=\d)/, '$1');
+const TR = { Pokemon: 'Pokémon', Trainer: 'Treinador', Energy: 'Energia', Supporter: 'Apoiador', Stadium: 'Estádio', Tool: 'Ferramenta', Item: 'Item',
+  Basic: 'Básico', Stage1: 'Estágio 1', Stage2: 'Estágio 2', Normal: 'Normal', Special: 'Especial' };
+async function fromTcgdex(id, idioma, totalTxt) {
+  const c = await getJSON(`${TCG}/en/cards/${encodeURIComponent(id)}`);
+  const sid = c.set.id, s = setCache[sid] || (setCache[sid] = await getJSON(`${TCG}/en/sets/${encodeURIComponent(sid)}`));
+  let pc = null, ps = null;
+  if (idioma === 'Português') { try { pc = await getJSON(`${TCG}/pt/cards/${encodeURIComponent(id)}`); ps = await getJSON(`${TCG}/pt/sets/${encodeURIComponent(sid)}`); } catch {} }
+  const src = pc || c, v = c.variants || {}, on = ['normal', 'holo', 'reverse'].filter(k => v[k]);
+  const tot = /[A-Z]/i.test(c.localId) && totalTxt ? totalTxt : (s.cardCount && s.cardCount.official) || '';
+  const sub = c.trainerType || c.energyType;
+  const str = x => x == null ? '' : String(x);
+  return {
+    tcgId: str(c.id), nome: str(src.name || c.name), numero: tot ? `${c.localId}/${tot}` : str(c.localId),
+    colecao: str(s.name) + (ps && ps.name && ps.name !== s.name ? ` (${ps.name})` : ''),
+    codigo: str(s.abbreviation && s.abbreviation.official), serie: str(s.serie && s.serie.name), ano: str(s.releaseDate).slice(0, 4),
+    raridade: c.rarity && c.rarity !== 'None' ? str(c.rarity) : '', variante: on.length === 1 ? { normal: 'Normal', holo: 'Holo', reverse: 'Reverse Holo' }[on[0]] : '',
+    categoria: (TR[c.category] || str(c.category)) + (sub ? ' - ' + (TR[sub] || sub) : ''), tipo: (c.types || []).join(', '), hp: str(c.hp),
+    estagio: [TR[c.stage] || str(c.stage), str(c.suffix)].filter(Boolean).join(' '), idioma: idioma || '',
+    regulacao: str(c.regulationMark), ilustrador: str(c.illustrator),
+    fraqueza: (c.weaknesses || []).map(w => `${w.type} ${w.value || ''}`.trim()).join(', '),
+    resistencia: (c.resistances || []).map(w => `${w.type} ${w.value || ''}`.trim()).join(', '), recuo: str(c.retreat),
+    ataques: [...(src.abilities || []).map(a => `[Habilidade] ${a.name}`), ...(src.attacks || []).map(a => `${a.name}${a.damage ? ' ' + a.damage : ''}`)].join('; ')
+  };
+}
+/* sem número legível: busca pelo nome lido no topo e deixa a pessoa escolher a versão */
+const STOP = new Set(['basic', 'stage', 'evolves', 'from', 'pokemon', 'trainer', 'supporter', 'item', 'energy', 'stadium', 'tool', 'weakness', 'resistance', 'retreat',
+  'basico', 'estagio', 'evolui', 'treinador', 'apoiador', 'energia', 'fraqueza', 'resistencia', 'recuo', 'ability', 'habilidade', 'rule']);
+async function byName(full, words, idioma) {
+  const top = norm(full.split('\n').slice(0, 4).join(' ')).split(/[^a-z]+/).filter(w => w.length >= 4 && !STOP.has(w));
+  for (const w of top.slice(0, 3)) {
+    let list; try { list = await getJSON(`${TCG}/en/cards?name=${encodeURIComponent(w)}`); } catch { continue; }
+    const age = c => setList.findIndex(s => s.id === c.id.slice(0, c.id.lastIndexOf('-'))); // lista vem da mais antiga para a mais nova
+    const hits = list.map(c => ({ c, ns: nameScore(c.name, words) })).filter(h => h.ns >= .75 && age(h.c) >= 0)
+      .sort((a, b) => age(b.c) - age(a.c));
+    if (!hits.length) continue;
+    const label = c => { const sid = c.id.slice(0, c.id.lastIndexOf('-')), st = setList.find(s => s.id === sid); return `${c.name} · ${st ? st.name : sid} · nº ${c.localId}`; };
+    const alts = hits.slice(0, 40).map(h => ({ id: h.c.id, label: label(h.c), total: '' }));
+    const f = await fromTcgdex(alts[0].id, idioma, '');
+    return { j: { ...f, reconhecida: true, confianca: 'baixa', observacao: `Não consegui ler o número. Achei ${hits.length} versões de ${hits[0].c.name}: escolha a certa em Outras correspondências comparando o número no rodapé da carta.` }, alts };
+  }
+  return null;
+}
+async function viaFree(img) {
+  const { foot, full } = await ocr(img), text = foot + '\n' + full;
+  const idioma = /fraqueza|resist[eê]ncia|recuo|treinador|apoiador|est[aá]gio|b[aá]sico|ilus/i.test(text) ? 'Português'
+    : /weakness|resistance|retreat|trainer|supporter|basic|stage|illus/i.test(text) ? 'Inglês' : '';
+  const nums = [...parseNums(foot), ...parseNums(full)].filter((n, i, a) => a.findIndex(m => m.local === n.local && m.total === n.total) === i);
+  status('Buscando a carta no banco de dados…');
+  if (!setList) { // só cartas físicas: tira as coleções do TCG Pocket
+    const [all, pocket] = await Promise.all([getJSON(`${TCG}/en/sets`), getJSON(`${TCG}/en/series/tcgp`).catch(() => ({ sets: [] }))]);
+    const skip = new Set((pocket.sets || []).map(s => s.id)); setList = all.filter(s => !skip.has(s.id));
+  }
+  const words = norm(text).split(/[^a-z0-9]+/).filter(w => w.length >= 2);
+  if (!nums.length) return byName(full, words, idioma);
+  let cands = [];
+  const good = () => cands.some(c => c.totMatch && c.ns >= .6);
+  const seen = {};
+  async function look(local, totals, exact) { // busca um número e pontua por coleção e nome
+    const list = seen[local] || (seen[local] = await getJSON(`${TCG}/en/cards?localId=${encodeURIComponent(local)}`));
+    for (const c of list) {
+      if (idNorm(c.localId) !== idNorm(local)) continue;
+      const sid = c.id.slice(0, c.id.lastIndexOf('-')), st = setList.find(s => s.id === sid), off = st && st.cardCount && st.cardCount.official;
+      if (!st) continue;
+      const tot = totals.find(t => /[A-Z]/.test(t) || parseInt(t, 10) === off);
+      const totMatch = !!tot, ns = nameScore(c.name, words);
+      const old = cands.findIndex(x => x.id === c.id);
+      if (old >= 0 && cands[old].totMatch) continue;
+      if (old >= 0) cands.splice(old, 1);
+      cands.push({ id: c.id, name: c.name, set: st ? st.name : sid, total: tot || totals[0], totMatch, ns, exact: exact && tot === totals[0], score: (totMatch ? 2 : 0) + ns * 3 + (exact ? .5 : 0) });
+    }
+  }
+  for (const n of nums.slice(0, 3)) { await look(n.local, [n.total], true); if (good()) break; }
+  if (!good()) { // OCR costuma trocar dígitos parecidos (8/5/6/3/0...)
+    const CF = { 0: '869', 1: '74', 2: '7', 3: '8', 4: '1', 5: '863', 6: '85', 7: '12', 8: '56309', 9: '80' };
+    const vars = s => { const out = new Set([s]); [...s].forEach((ch, i) => { for (const r of CF[ch] || '') out.add(s.slice(0, i) + r + s.slice(i + 1)); });
+      if (s.length > 1) [...s].forEach((_, i) => out.add(s.slice(0, i) + s.slice(i + 1))); return [...out]; };
+    for (const n of nums.slice(0, 2)) {
+      const totals = /[A-Z]/.test(n.total) ? [n.total] : vars(n.total);
+      for (const l of vars(n.local).slice(0, 14)) { try { await look(l, totals, false); } catch {} if (good()) break; }
+      if (good()) break;
+    }
+    cands.forEach(c => { if (c.ns < .6) c.score -= 1; });
+  }
+  cands = cands.filter(c => c.totMatch || c.ns >= .99).sort((a, b) => b.score - a.score);
+  if (!cands.length || (!cands[0].totMatch && cands[0].ns < .6)) return byName(full, words, idioma);
+  const best = cands[0], sameNum = cands.filter(c => c.totMatch).length;
+  const confianca = best.totMatch && best.ns >= .6 ? (best.exact ? 'alta' : 'media') : (best.totMatch && sameNum === 1 && best.exact) || best.ns >= .99 ? 'media' : 'baixa';
+  const f = await fromTcgdex(best.id, idioma, best.total);
+  const alts = cands.slice(0, 8).map(c => ({ id: c.id, label: `${c.name} · ${c.set}`, total: c.total }));
+  return { j: { ...f, reconhecida: true, confianca, observacao: alts.length > 1 ? 'Se não for essa, escolha em Outras correspondências.' : '' }, alts };
+}
 
 /* Dentro do claude.ai: capacidade sample */
 async function viaClaude(img) {
@@ -320,7 +474,7 @@ async function viaApi(img) {
 }
 function errMsg(e) {
   const E = sdk || {};
-  if (E.AuthenticationError && e instanceof E.AuthenticationError) return 'Chave da API inválida. Confira em Configurar reconhecimento automático.';
+  if (E.AuthenticationError && e instanceof E.AuthenticationError) return 'Chave da API inválida. Confira em Usar chave da API.';
   if (E.PermissionDeniedError && e instanceof E.PermissionDeniedError) return 'Essa chave não tem permissão para usar o modelo.';
   if (E.RateLimitError && e instanceof E.RateLimitError) return 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.';
   if (E.BadRequestError && e instanceof E.BadRequestError) return /credit|balance/i.test(e.message || '') ? 'Sem créditos na conta da API. Adicione créditos no console da Anthropic.' : 'A API recusou a imagem. Tente outra foto.';
@@ -330,6 +484,7 @@ function errMsg(e) {
   if (code === 'rate_limited') return 'Muitas leituras seguidas. Aguarde alguns segundos e tente de novo.';
   if (code === 'not_granted') return 'Permissão para reconhecer cartas não concedida. Preencha os dados manualmente.';
   if (code === 'refusal') return 'O modelo não analisou essa imagem. Tente outra foto ou preencha os dados.';
+  if (code === 'net' || code === 'tcgdex') return 'Não consegui acessar o banco de cartas. Verifique a internet e tente de novo.';
   if (!sdk && engine() === 'api') return 'Não consegui carregar o SDK da Anthropic. Verifique a internet.';
   return 'Não consegui ler a carta. Tente de novo ou preencha os dados.';
 }
@@ -340,18 +495,22 @@ async function handleFile(f) {
   const prev = $('#prev'); prev.src = img.src; prev.hidden = false; $('#hint').hidden = true;
   const thumb = scaled(img, 220).toDataURL('image/jpeg', .7);
   const eng = engine();
-  if (!eng) { status('Reconhecimento automático desativado. Preencha os dados ou configure sua chave da API.', true); openSheet({ thumb, qtd: 1 }, { note: 'Reconhecimento desativado: preencha manualmente.' }); return; }
+  if (!eng) { status('Reconhecimento automático indisponível nesta visualização. Preencha os dados.', true); openSheet({ thumb, qtd: 1 }, { note: 'Reconhecimento indisponível: preencha manualmente.' }); return; }
   document.body.classList.add('busy'); status('Reconhecendo a carta…');
   try {
-    const j = eng === 'claude' ? await viaClaude(img) : await viaApi(img);
+    let j, alts = null;
+    if (eng === 'claude') j = await viaClaude(img);
+    else if (eng === 'api') j = await viaApi(img);
+    else { const r = await viaFree(img); j = r ? r.j : { reconhecida: false, observacao: 'Não encontrei o número da carta. Fotografe de perto, com boa luz e o rodapé (ex.: 025/198) nítido.' }; alts = r && r.alts; }
     const c = { thumb, qtd: 1 };
     for (const [k] of F) c[k] = String(j[k] ?? '').trim().slice(0, 600);
+    if (j.tcgId) c.tcgId = String(j.tcgId);
     c.confianca = ['alta', 'media', 'baixa'].includes(j.confianca) ? j.confianca : 'media';
-    if (j.reconhecida === false) { status('Não reconheci uma carta nessa foto. Tente com mais luz e a carta inteira no quadro.', true); openSheet(c, { note: String(j.observacao || 'Carta não reconhecida: preencha manualmente.') }); return; }
+    if (j.reconhecida === false) { status('Não reconheci a carta nessa foto. Tente com mais luz e a carta inteira no quadro.', true); openSheet(c, { note: String(j.observacao || 'Carta não reconhecida: preencha manualmente.') }); return; }
     const conf = { alta: 'Confiança alta', media: 'Confiança média: confira os dados', baixa: 'Confiança baixa: confira os dados' }[c.confianca];
     status(`${c.nome || 'Carta'} · ${c.colecao || 'coleção?'} ${c.numero || ''}`.trim());
     if ($('#quickChk').checked && c.confianca === 'alta' && c.nome && c.numero) await addCard(c);
-    else openSheet(c, { note: conf + (j.observacao ? ' · ' + String(j.observacao) : '') });
+    else openSheet(c, { note: conf + (j.observacao ? ' · ' + String(j.observacao) : ''), alts });
   } catch (e) {
     const msg = errMsg(e);
     if (e && e.code === 'not_granted') { sample = null; syncCfg(); }
@@ -404,8 +563,8 @@ function syncCfg() {
   $('#cfg').hidden = inClaude();
   if (eng === 'claude') status('Pronto para escanear.');
   else if (eng === 'api') status('Pronto para escanear. Reconhecimento pela sua chave da API.');
-  else if (inClaude()) status('Reconhecimento automático indisponível nesta visualização; você pode digitar os dados.', true);
-  else status('Reconhecimento automático desativado. Toque em Configurar para usar sua chave da API, ou digite os dados.', true);
+  else if (eng === 'free') status('Pronto para escanear. Mantenha o número do rodapé (ex.: 025/198) nítido na foto.');
+  else status('Reconhecimento automático indisponível nesta visualização; você pode digitar os dados.', true);
 }
 $('#cfg').addEventListener('click', () => { $('#keyIn').value = apiKey(); $('#keyDel').hidden = !apiKey(); $('#keyDlg').showModal(); });
 $('#keyCancel').addEventListener('click', () => $('#keyDlg').close());
